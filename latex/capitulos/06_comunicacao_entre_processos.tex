@@ -1,0 +1,772 @@
+\chapter{Comunicação Entre Processos (IPC)}
+
+\chapterauthor{Daniel Monteiro Ribeiro, Gabriel D. Panovich de Barros, Samuel Romano Ribeiro}
+
+
+%-------------------------------------------------------------------------------
+\section{Descrição}
+%-------------------------------------------------------------------------------
+% Descreva em alto nível o que este módulo faz e qual problema ele resolve
+% dentro do sistema operacional.
+%
+
+Este módulo descreve mecanismos de Comunicação entre Processos (IPC), que permitem a cooperação entre diferentes processos. Em diversos cenários, é imprescindível que processos independentes trabalhem de maneira coordenada para alcançar um objetivo comum. É por meio dos mecanismos de IPC que essa cooperação acontece, possibilitando a troca de informações e a sincronização entre processos. Neste capítulo serão detalhados 3 mecanismos de IPC que foram implementados no sistema operacional Ufskernel: Semáforos, Memória Compartilhada e Troca de Mensagens; bem como a adição de uma rotina de cópia de conteúdo em memória.
+
+%-------------------------------------------------------------------------------
+\section{Semáforos}
+%-------------------------------------------------------------------------------
+% Descreva em alto nível o que este módulo faz e qual problema ele resolve
+% dentro do sistema operacional.
+%
+
+O mecanismo IPC de semáforos busca oferecer a processos um meio de se coordenarem, neste meio de comunicação nenhum dado é diretamente enviado entre processos, a ideia dos semáforos é oferecer uma estrutura de dados compartilhada que disponibiliza sincronização. Um semáforo é uma estrutura de dados simples, ele possui um contador que é incrementado por processos produtores e decrementado por processos consumidores. Uma possível analogia é: o contador representa ingressos disponíveis em um ponto (semáforo); um processo produtor é responsável por abastecer o ponto com ingressos toda vez que julgar necessário. Do outro lado existem os processos consumidores, que aguardam por ingressos no ponto como um meio de sinalização para iniciarem alguma tarefa. Processos que buscam um ingresso em um ponto vazio ficam bloqueados e esperam em uma fila ordenada por ordem de chegada, quando um ingresso é depositado o primeiro da fila ganha passagem, podendo continuar sua execução.
+
+%-------------------------------------------------------------------------------
+\subsection{Decisões de Arquitetura e Design}
+%-------------------------------------------------------------------------------
+% Justificar o porque de ter feito as coisas de uma certa maneira.
+%
+% Tópicos a cobrir:
+% - Quais alternativas foram consideradas?
+% - Por que a abordagem escolhida foi a melhor para este projeto?
+% - Quais são as limitações ou trade-offs da abordagem escolhida?
+%
+
+A implementação desenvolvida é fortemente inspirada nos semáforos nomeados da API de semáforos POSIX. Essa API apresenta dois tipos de semáforos: os nomeados (named) e os não nomeados (unnamed). A diferença entre eles está na forma como são identificados e compartilhados: os semáforos nomeados são identificados por um nome, permitindo que diferentes processos acessem o mesmo objeto, enquanto os semáforos não nomeados são inicializados diretamente em uma região de memória. Para que estes últimos sejam compartilhados entre processos distintos, essa região deve ser compartilhada entre eles. Nossa implementação é baseada nos semáforos nomeados, pois a utilização dos semáforos não nomeados entre processos depende de mecanismos de memória compartilhada, cuja implementação é tratada separadamente neste projeto.
+
+
+%-------------------------------------------------------------------------------
+\subsection{Detalhes da Implementação}
+%-------------------------------------------------------------------------------
+% Descreva como a solução foi implementada, conectando o código
+% à teoria.
+%
+% Tópicos a cobrir:
+% - Principais estruturas de dados (structs) e suas funções.
+% - Algoritmos chave utilizados.
+% - Fluxo de execução das funções mais importantes.
+% - Inclua pequenos trechos de código com o pacote 'listings'.
+%
+
+Todo o funcionamento dos semáforos gira em torno da manipulação da struct \texttt{sem\_t}:
+\begin{lstlisting}[
+    language=C,
+    caption={Estrutura de dados \texttt{sem\_t}},
+    label={lst:sem_t}
+]
+typedef struct{
+    char used;
+    char name[MAX_SEM_NAME_SIZE];
+    unsigned counter;
+    process waiting_queue[MAX_QUEUE_SIZE];
+    int head;
+    int tail;
+} sem_t;
+\end{lstlisting}
+No momento do desenvolvimento da API, o sistema operacional não apresentava uma forma de alocação dinâmica. Ou seja, foi necessária a criação de um número estático de instâncias da struct \texttt{sem\_t}.
+\begin{lstlisting}[
+    language=C,
+    caption={Vetor estático de \texttt{sem\_t}},
+    label={lst:vetor-sem_t}
+]
+// Criacao de NUM_SEMAPHORES (10) semaforos estaticos
+sem_t sems[NUM_SEMAPHORES] = {0};
+\end{lstlisting}
+Além disso, foi adicionado o campo \texttt{used}, de um byte, para identificar quais estruturas já estão sendo utilizadas. O valor \texttt{0} indica que a estrutura está livre, enquanto o valor \texttt{1} indica que está ocupada. O acesso e criação de semáforos ocorre por solicitação através de um nome, em cada semáforo, o campo \texttt{name} guarda esta informação.
+
+Agora, o campo \texttt{counter}, possivelmente o mais importante da estrutura, tem o propósito de guardar a quantidade de ingressos disponíveis, nunca assumindo um valor menor que zero. A manipulação desse campo deve ser feita exclusivamente pelas chamadas de função da própria API, e nunca de maneira direta, pelos campos da estrutura.
+
+O acesso direto aos campos da estrutura pode causar problemas de concorrência. As funções da API encaminham as operações para chamadas de sistema, mas a entrada em modo supervisor não garante, por si só, sua atomicidade. O tratador atual não mascara explicitamente as IRQs durante essas operações.
+
+Por fim, a struct também apresenta uma fila circular \texttt{waiting\_queue[MAX\_QUEUE\_SIZE]}, destinada para processos que pedem por um ingresso, por meio da função \texttt{sem\_wait()}, mas não existe nenhum ingresso disponível (\texttt{counter} = \texttt{0});
+
+%-------------------------------------------------------------------------------
+\subsection{Interface Pública (API)}
+%-------------------------------------------------------------------------------
+% Documente como outros módulos do kernel podem usar este módulo.
+% Essencialmente, é a documentação do arquivo .h correspondente.
+%
+% Para cada função pública:
+% - Nome da função.
+% - Descrição do que ela faz.
+% - Parâmetros (o que cada um significa).
+% - Valor de retorno (o que ela retorna e em que casos).
+%
+
+\begin{description}
+
+    \item[\texttt{sem\_t *sem\_open(char name[], int flag, int value)}]
+    Cria/procura um semáforo com o nome passado em \texttt{name}, o campo \texttt{flag} é importante para determinar se a chamada procura encontrar um semáforo existente ou criar um novo. Para criar um semáforo, \texttt{flag} deve ter o bit \texttt{SEM\_CREATE} aceso; para encontrar, deve ser apagado.
+
+    O campo \texttt{value} serve para decidir o valor inicial do \texttt{counter} no momento de criação do semáforo. O valor contido em \texttt{value} é ignorado nos casos em que o bit \texttt{SEM\_CREATE} da \texttt{flag} está apagado.
+
+    O retorno da função é um ponteiro para o semáforo em caso de sucesso na chamada, e \texttt{NULL} caso algo dê errado, como, por exemplo, uma chamada para criar um semáforo com um nome que já está sendo utilizado, a busca por um semáforo que não foi criado ou uma chamada com um nome maior que o limite \texttt{MAX\_SEM\_NAME\_SIZE}.
+
+    \item[\texttt{int sem\_post(sem\_t *sem)}]
+    Incrementa o campo \texttt{counter} do semáforo passado como parâmetro caso não existam processos em espera na \texttt{waiting\_queue} (\texttt{head == tail}). Caso existam processos esperando na fila, em vez de incrementar o contador, desbloqueia o primeiro processo da fila e incrementa o marcador \texttt{head}.
+    
+    Retorna \texttt{0} em chamadas bem-sucedidas e \texttt{-1} nos casos em que o semáforo passado como parâmetro é inválido.
+
+    \item[\texttt{int sem\_wait(sem\_t *sem)}]
+    Procura um ingresso no semáforo passado como parâmetro, caso o \texttt{counter} seja maior que zero, ele é decrementado e o processo continua sua execução normalmente. Caso o valor de \texttt{counter} seja igual a zero, o processo que chamou a função entra na \texttt{waiting\_queue}, fica bloqueado e passa o controle da CPU.
+
+    Retorna \texttt{0} em chamadas bem-sucedidas e \texttt{-1} nos casos em que o semáforo passado como parâmetro é inválido.   
+
+    \item[\texttt{int sem\_destroy(sem\_t *sem)}]
+    Libera o semáforo passado como parâmetro, marcando-o como livre, \texttt{used = 0}, e reinicia a sua fila, \texttt{head = 0} e \texttt{tail = 0}. É importante observar que, assim como na API de semáforos POSIX, é responsabilidade do programador fazer a chamada dessa função em um momento apropriado. Chamar essa função enquanto outros processos utilizam o semáforo passado como parâmetro resultará em comportamento indefinido.
+
+    Retorna \texttt{0} em chamadas bem sucedidas e \texttt{-1} nos casos em que o semáforo passado como parâmetro é inválido. 
+
+\end{description}
+
+%-------------------------------------------------------------------------------
+\subsection{Testes e Verificação}
+%-------------------------------------------------------------------------------
+% Mostre como o funcionamento do módulo foi testado e validado.
+%
+% Tópicos a cobrir:
+% - Descreva a rotina de teste que foi adicionada à função kmain().
+% - Inclua a saída esperada (e obtida) na console serial do QEMU.
+% - Explique quais casos de borda foram testados.
+%
+
+Para validar o funcionamento do módulo, um programa \texttt{semaphores} foi criado. A ideia do programa é a seguinte: Um processo produtor cria o semáforo. Outros três processos obtêm acesso ao semáforo e esperam por um ingresso por meio da chamada \texttt{sem\_wait()}. O processo produtor tem o objetivo de disponibilizar nove ingressos por meio de chamadas à função \texttt{sem\_post()}. Cada um dos processos consumidores busca ganhar passagem pelo semáforo um total de três vezes. O programa sinaliza o que está acontecendo por meio de chamadas \texttt{printf()}, como, por exemplo: "Produtor produziu um produto", "Processo consumidor1 ganha a vez", etc...
+
+O resultado (apresentado parcialmente) da execução do programa \texttt{semaphores}, utilizando a API implementada:
+
+\begin{lstlisting}[
+    language=C,
+    caption={Partes da saída serial do QEMU executando semaphores},
+    label={lst:programa-semaphores}
+]
+Um processo produtor cria um semaforo 'Semaforo1'.
+Semaforo criado!
+Agora o processo produtor cria 3 processos filhos consumidores.
+Processo consumidor1 se conecta ao semaforo 'Semaforo1'.
+Processo consumidor2 se conecta ao semaforo 'Semaforo1'.
+Processo consumidor3 se conecta ao semaforo 'Semaforo1'.
+Processo consumidor1 aguarda no semaforo...
+Processo consumidor2 aguarda no semaforo...
+Processo consumidor3 aguarda no semaforo...
+Produtor produziu um produto!
+Processo consumidor1 ganha a vez!
+Processo consumidor1 trabalhando...
+Produtor produziu um produto!
+Processo consumidor2 ganha a vez!
+Processo consumidor2 trabalhando...
+Processo consumidor1 consumiu e produziu: 1 vezes!
+Processo consumidor1 aguarda no semaforo...
+Produtor produziu um produto!
+Processo consumidor3 ganha a vez!
+Processo consumidor3 trabalhando...
+Processo consumidor2 consumiu e produziu: 1 vezes!
+Produtor produziu um produto!
+(...)
+Processo consumidor1 consumiu e produziu: 3 vezes!
+Processo consumidor3 aguarda no semaforo...
+Produtor produziu um produto!
+Processo produtor terminou todo o trabalho!
+Processo consumidor1 finalizou todo o trabalho.
+Processo consumidor3 ganha a vez!
+Processo consumidor3 trabalhando...
+Processo consumidor2 consumiu e produziu: 3 vezes!
+Processo consumidor2 finalizou todo o trabalho.
+Processo consumidor3 consumiu e produziu: 3 vezes!
+Processo consumidor3 finalizou todo o trabalho.
+Programa encerrando.
+\end{lstlisting}
+
+A execução do programa demonstra o funcionamento esperado da API. Os processos têm sua execução bloqueada ao esperar no semáforo e são desbloqueados quando o produtor disponibiliza um ingresso e eles ocupam a primeira posição da fila. A ordem de desbloqueio dos consumidores corresponde à ordem de chegada na fila, conforme esperado pela implementação FIFO.
+
+%-------------------------------------------------------------------------------
+\section{Memória Compartilhada}
+%-------------------------------------------------------------------------------
+% Descreva em alto nível o que este módulo faz e qual problema ele resolve
+% dentro do sistema operacional.
+%
+O mecanismo de IPC de memória compartilhada busca oferecer aos processos um acesso direto a uma mesma região de memória física, sem intermediação recorrente do SO. Normalmente, cada processo possui seu próprio espaço de endereçamento virtual e suas respectivas tabelas de páginas, isolados dos demais processos. Este mecanismo de IPC permite que páginas virtuais de processos diferentes sejam mapeadas para os mesmos quadros de memória física, criando, desse modo, uma região de memória compartilhada. O SO tem como responsabilidade realizar o mapeamento da zona de memória dos processos envolvidos. Entretanto, após a criação da zona, os processos podem manipular dados diretamente, sem a necessidade de intervenção do SO a cada operação de leitura ou escrita. Isso faz com que essa abordagem de comunicação seja considerada uma das mais eficientes, especialmente em cenários que envolvem a transferência frequente de grandes volumes de dados. A falta de intermediação do SO também traz suas complicações: o acesso às zonas de memória compartilhada não é naturalmente sincronizado, o que nos leva a problemas de concorrência e a necessidade de introduzir ferramentas que possibilitam esta sincronização (quando necessária).  
+
+%-------------------------------------------------------------------------------
+\subsection{Decisões de Arquitetura e Design}
+%-------------------------------------------------------------------------------
+% Justificar o porque de ter feito as coisas de uma certa maneira.
+%
+% Tópicos a cobrir:
+% - Quais alternativas foram consideradas?
+% - Por que a abordagem escolhida foi a melhor para este projeto?
+% - Quais são as limitações ou trade-offs da abordagem escolhida?
+%
+O desenvolvimento da implementação apresentada foi baseado na API de memória compartilhada POSIX, principalmente devido à sua simplicidade. Algumas adaptações foram necessárias, pois, no momento do desenvolvimento deste módulo, o SO ainda não possuía um sistema de arquivos, infraestrutura utilizada pela implementação de referência da API POSIX. Essa abordagem trabalha com a criação de objetos de memória compartilhada, que são identificados por nomes e disponibilizados por meio de uma interface semelhante à de arquivos, geralmente utilizando um diretório reservado. Como essa infraestrutura não estava disponível, optou-se por armazenar os objetos de memória compartilhada em estruturas de dados globais, mantidas durante o tempo de execução do sistema operacional.
+
+
+%-------------------------------------------------------------------------------
+\subsection{Detalhes da Implementação}
+%-------------------------------------------------------------------------------
+% Descreva como a solução foi implementada, conectando o código
+% à teoria.
+%
+% Tópicos a cobrir:
+% - Principais estruturas de dados (structs) e suas funções.
+% - Algoritmos chave utilizados.
+% - Fluxo de execução das funções mais importantes.
+% - Inclua pequenos trechos de código com o pacote 'listings'.
+%
+A implementação realizada não corresponde exatamente à implementação convencional do mecanismo IPC de memória compartilhada. O motivo disso é o seguinte: no momento do desenvolvimento do módulo, o SO ainda não apresenta um sistema de paginação individual para cada processo. Atualmente, todos os processos compartilham uma mesma tabela de páginas; consequentemente, os mapeamentos presentes nela são comuns a todos os processos durante o tempo de execução do sistema.
+
+A implementação apresentada possui todas as funções essenciais para oferecer o mecanismo de memória compartilhada e reproduz fielmente os resultados esperados de uma IPC convencional. Entretanto, suas operações foram adaptadas para atender à situação atual do SO, não realizando internamente o compartilhamento por meio do mapeamento de páginas físicas nos espaços de endereçamento de diferentes processos. Por conta disso, para que o aprendizado do leitor não seja prejudicado, esta seção também se dedica a explicar como o mecanismo funcionaria caso o SO já apresentasse o sistema de paginação individualizado.
+
+A principal estrutura de dados do módulo é a \texttt{shm\_object}:
+\begin{lstlisting}[
+    language=C,
+    caption={Estrutura de dados \texttt{shm\_object}},
+    label={lst:shm_object}
+]
+struct shm_object{
+    char used;          // Para lidar com a falta de malloc
+
+    char name[MAX_SHM_NAME_SIZE];
+
+    unsigned int size;
+    unsigned int num_pages;
+
+    struct shm_page pages[MAX_SHM_PAGES];
+    
+};
+\end{lstlisting}
+Para lidar com a falta de alocação dinâmica, além do vetor estático de structs \texttt{shm\_object}, a estrutura apresenta um campo \texttt{used}, que indica se a estrutura está sendo utilizada, possuindo o valor \texttt{0} quando está livre e \texttt{1} caso contrário.
+
+A estrutura também apresenta o campo \texttt{name[MAX\_SHM\_NAME\_SIZE]}, que armazena o nome do objeto, dado que é usado para que processos referenciem a um mesmo objeto.
+
+Além dos campos \texttt{size} e \texttt{numpages}, que servem para armazenar o tamanho em bytes e número de páginas do objeto, respectivamente, a estrutura apresenta um campo essencial para seu funcionamento, o vetor \texttt{pages[MAX\_SHM\_PAGES]}. Esse vetor, do tipo \texttt{shm\_page}, armazena informações a respeito de cada página do objeto de memória compartilhada, como por exemplo: o estado da página (não alocada, residente ou trocada), o frame físico em que está armazenada, caso esteja residente, e sua posição na área de troca (swap), caso esteja trocada.
+\begin{lstlisting}[
+    language=C,
+    caption={Enum \texttt{shm\_page\_state} e struct \texttt{shm\_page}},
+    label={lst:shm_page_state e shm_page}
+]
+enum shm_page_state{
+    SHM_PAGE_UNALLOCATED,
+    SHM_PAGE_RESIDENT,
+    SHM_PAGE_SWAPPED
+};
+
+struct shm_page{
+    enum shm_page_state state;
+
+    unsigned int frame;         // Frame fisico, se estiver na RAM
+    unsigned int swap_slot;     // Posicao swap, se estiver no disco
+
+    void* place_holder_page_pointer; // Isso nao faz parte da implementacao final, eh apenas uma adaptacao para que o codigo funcione e a ideia de memoria compartilhada possa ser observada funcinando
+};
+\end{lstlisting}
+Essas informações são de extrema importância, pois permitem que o SO identifique a situação de cada página e obtenha os dados necessários para realizar os mapeamentos nos espaços de endereçamento dos processos envolvidos. Quando ocorre um page fault pela tentativa de acessar uma região de memória compartilhada, é por meio do vetor \texttt{pages[MAX\_SHM\_PAGES]} que o SO obtém informações sobre a situação da página acessada. Dada essa explicação, é importante relembrar que o SO ainda não apresenta os mecanismos necessários para que essas informações sejam efetivamente utilizadas. Na implementação atual, o único campo de \texttt{shm\_page} utilizado é o \texttt{place\_holder\_page\_pointer}, que armazena um ponteiro para o endereço da página. Esse endereço é visível para todos os processos devido à ausência de paginação individualizada.
+
+Para finalizar, a última estrutura apresentada na implementação é a \texttt{shm\_mapping}:
+\begin{lstlisting}[
+    language=C,
+    caption={Estrutura de dados \texttt{shm\_mapping}},
+    label={lst:shm_mapping}
+]
+struct shm_mapping{
+    struct shm_object* object;
+    
+    char* virtual_start;
+
+    unsigned int mapping_size;
+    unsigned int object_offset;
+};
+\end{lstlisting}
+Ela armazena as informações referentes ao mapeamento de um processo sobre determinado objeto. Nem todo processo necessariamente deseja mapear o objeto inteiro, assim como nem todo processo deseja iniciar o mapeamento a partir de sua primeira página. É justamente dessas possibilidades que surge a necessidade de manter uma estrutura de dados como a \texttt{shm\_mapping}. Ela possui campos que armazenam o objeto ao qual o mapeamento está associado, o endereço virtual inicial da região mapeada, o tamanho do mapeamento e o deslocamento em relação ao início do objeto.
+
+%-------------------------------------------------------------------------------
+\subsection{Interface Pública (API)}
+%-------------------------------------------------------------------------------
+% Documente como outros módulos do kernel podem usar este módulo.
+% Essencialmente, é a documentação do arquivo .h correspondente.
+%
+% Para cada função pública:
+% - Nome da função.
+% - Descrição do que ela faz.
+% - Parâmetros (o que cada um significa).
+% - Valor de retorno (o que ela retorna e em que casos).
+%
+
+\begin{description}
+
+    \item[\texttt{int sys\_shm\_create(char* name, int flag, unsigned int size)}]
+    Cria/procura um objeto de memória compartilhada com o nome passado em \texttt{name}, o campo de flag é importante para determinar se a chamada procura encontrar um objeto existente ou criar um novo. Para criar um objeto, \texttt{flag} deve ter o bit \texttt{SHM\_CREATE} aceso; para encontrar, deve ser apagado.
+
+    O campo \texttt{size} serve para indicar o tamanho do objeto criado. O valor contido em \texttt{size} é ignorado nos casos em que o bit \texttt{SHM\_CREATE} da \texttt{flag} está apagado.
+
+    O retorno da função é \texttt{0} em caso de sucesso na chamada, e \texttt{-1} caso algo dê errado, como, por exemplo, uma chamada para criar um objeto com um nome que já está sendo utilizado, a busca por um objeto que não foi criado ou uma chamada com um nome maior que o limite \texttt{MAX\_SHM\_NAME\_SIZE}.
+
+    \item[\texttt{void* sys\_shm\_map(char* name, unsigned int object\_offset, unsigned int size)}]
+    Esta função ainda não foi fielmente implementada. Atualmente, ela retorna um ponteiro para a primeira página do objeto de memória compartilhada cujo nome é passado como parâmetro. Caso não exista um objeto com o nome informado, o retorno será \texttt{NULL}.
+
+    Na implementação definitiva, a função mantém o mesmo tipo de retorno, porém o ponteiro passa a fazer referência ao endereço virtual inicial da região do objeto mapeada no espaço de endereçamento do processo. Dessa forma, cada processo poderá acessar a região compartilhada por meio de seu próprio endereço virtual, respeitando o deslocamento e o tamanho solicitados.
+
+    \item[\texttt{int sys\_shm\_unmap(char* name)}]
+    No momento esta função ainda não foi implementada e seu retorno possui valor fixo de \texttt{-1}.
+
+    Na implementação definitiva, a função será responsável por desassociar o objeto de memória compartilhada, identificado pelo nome passado como parâmetro, do espaço de endereçamento virtual do processo chamador. A função retornará \texttt{0} em caso de sucesso e \texttt{-1} caso não exista um mapeamento associado ao nome informado.
+
+    \item[\texttt{int sys\_shm\_destroy(char* name)}]
+    Destrói um objeto de memória compartilhada identificado pelo nome passado como parâmetro, liberando a estrutura para reutilização (\texttt{used = 0}). Retorna \texttt{0} em caso de sucesso e \texttt{-1} caso não exista um objeto com o nome informado.
+    
+    É importante ressaltar que a utilização correta desta chamada é responsabilidade do programador. Destruir um objeto enquanto ele ainda está sendo utilizado por outros processos pode comprometer os mapeamentos existentes, resultando em comportamento indefinido.  
+    
+    
+\end{description}
+
+%-------------------------------------------------------------------------------
+\subsection{Testes e Verificação}
+%-------------------------------------------------------------------------------
+% Mostre como o funcionamento do módulo foi testado e validado.
+%
+% Tópicos a cobrir:
+% - Descreva a rotina de teste que foi adicionada à função kmain().
+% - Inclua a saída esperada (e obtida) na console serial do QEMU.
+% - Explique quais casos de borda foram testados.
+%
+Para validar o funcionamento do módulo, um programa \texttt{sharedmemory} foi criado. A ideia do programa é a seguinte: existem dois processos. Inicialmente, um deles cria um objeto de memória compartilhada e, em seguida, ambos realizam o mapeamento desse objeto. O primeiro processo tem como objetivo escrever uma mensagem em uma região da memória compartilhada e, ao finalizar a escrita, sinaliza sua conclusão por meio de um caractere especial, armazenado em um endereço previamente combinado da região compartilhada. O segundo processo, por sua vez, aguarda essa sinalização para então escrever no terminal a mensagem produzida pelo primeiro processo. Após a identificação da sinalização e a impressão da mensagem, o programa encerra sua execução.
+
+O resultado da execução do programa \texttt{sharedmemory}, utilizando a API implementada:
+\begin{lstlisting}[
+    language=C,
+    caption={Saída serial do QEMU executando sharedmemory},
+    label={lst:programa-sharedmemory}
+]
+Dois processos irao acessar a mesma regiao de memoria...
+Um deles escreve uma mensagem em um endereco, e quando finaliza sinaliza em um endereco da memoria compartilhada com um caractere especial
+O outro processo aguarda pela sinalizacao, e quando a identifica ele imprime a mensagem escrita pelo primeiro processo
+Processo 1 cria o espaco de memoria compartilhada e obtém acesso!
+Processo 1 escrevendo...
+Processo 2 obtem acesso!
+Processo 1 escrevendo...
+Processo 2 esperando...
+Processo 1 escrevendo...
+Processo 2 esperando...
+Processo 1 escrevendo...
+Processo 1 escrevendo...
+Processo 2 esperando...
+Processo 1 terminou!
+Processo 2 identificou o caractere!
+Imprimindo mensagem:
+abcdefghijklmnopqrstuvwxyz
+Fim!
+\end{lstlisting}
+
+A execução do programa demonstra o comportamento esperado da API. Os dois processos conseguem acessar a mesma região de memória compartilhada e utilizá-la para trocar informações. O primeiro processo escreve a mensagem e sinaliza a conclusão da operação, enquanto o segundo identifica essa sinalização e imprime corretamente a mensagem no terminal.
+
+Vale ressaltar que o resultado valida o funcionamento da implementação atual, considerando as adaptações realizadas para atender à arquitetura presente do SO, não demonstrando ainda o funcionamento do mecanismo por meio de mapeamentos independentes nas tabelas de páginas de cada processo.
+
+%-------------------------------------------------------------------------------
+\section{Troca de Mensagens}
+%-------------------------------------------------------------------------------
+% Descreva em alto nível o que este módulo faz e qual problema ele resolve
+% dentro do sistema operacional.
+%
+
+A comunicação por troca de mensagens baseia-se no envio e recebimento de mensagens entre processos. Um primeiro processo envia informações através da primitiva \texttt{send}, enquanto um segundo processo obtém essas informações através da primitiva \texttt{receive} \cite{tanenbaum2015}. 
+No UFSKernel, a comunicação é indireta: as mensagens não são endereçadas diretamente a um processo, mas a uma fila de mensagens mantida pelo núcleo, que funciona como uma caixa postal \cite{tanenbaum2015}. Para exemplificar, supomos dois processos $A$ e $B$, em que $A$ deseja compartilhar uma informação com $B$. Ambos combinam previamente uma chave e obtêm, a partir dela, a mesma fila. O processo $A$ escreve uma mensagem com as informações que pretende transmitir e a deposita na fila, que faz o papel de mensageiro. Quando $B$ consulta a fila, retira a mensagem e lê o seu conteúdo. Caso $B$ precise responder, pode escrever uma resposta e depositá-la na mesma fila, ou em outra, para que $A$ a retire. Assim, $A$ e $B$ não precisam conhecer o identificador um do outro, nem estar executando no mesmo instante. Esse modelo segue as filas de mensagens do System V \cite{sysvipc7}, de onde vêm os nomes das chamadas de sistema \texttt{msgget}, \texttt{msgsnd} e \texttt{msgrcv}.
+
+
+%-------------------------------------------------------------------------------
+\subsection{Decisões de Arquitetura e Design}
+%-------------------------------------------------------------------------------
+% Justificar o porque de ter feito as coisas de uma certa maneira.
+%
+% Tópicos a cobrir:
+% - Quais alternativas foram consideradas?
+% - Por que a abordagem escolhida foi a melhor para este projeto?
+% - Quais são as limitações ou trade-offs da abordagem escolhida?
+%
+
+A abordagem de troca por mensagens introduz alguns problemas que não existem com semáforos, especialmente considerando comunicação entre diferentes máquinas conectadas em uma rede \cite{tanenbaum2015}. Esse caso específico foge do escopo do projeto, logo não é um problema a ser considerado: remetente e destinatário executam na mesma máquina e a mensagem é copiada pelo próprio núcleo, então não há perda de informações durante a comunicação. As situações de falha que restam são locais, como tentar enviar para uma fila cheia ou receber de uma fila vazia, e são sempre informadas ao processo por meio de um código de erro.
+
+As principais decisões tomadas no projeto do módulo foram as seguintes.
+
+\begin{description}
+    \item[Comunicação indireta por chave.]
+    Uma alternativa seria a comunicação direta, em que o remetente informa o identificador (PID) do destinatário. Optamos pela comunicação indireta, em que os processos se encontram em uma fila identificada por uma chave numérica. Dessa forma, os processos não precisam conhecer o PID um do outro e mais de dois processos podem usar a mesma fila. Como desvantagem, não há controle de acesso: qualquer processo que conheça a chave (ou o índice da fila) consegue enviar e receber mensagens nela.
+
+    \item[Memória estática.]
+    Como o núcleo ainda não possui uma rotina de alocação dinâmica de memória, todas as filas são declaradas em um vetor estático, com tamanhos fixos: 8 filas, cada uma com até 16 mensagens de até 64 bytes. Isso torna a implementação simples e previsível, mas a memória da tabela (cerca de 9 KB) fica reservada mesmo quando nenhuma fila está em uso, e os limites só podem ser alterados recompilando o núcleo.
+
+    \item[Fila circular com contador.]
+    Cada fila é um vetor circular, o que permite inserir no fim e retirar do início em tempo constante, sem deslocar as mensagens. Como em uma fila circular os índices de cabeça e cauda são iguais tanto quando a fila está vazia quanto quando está cheia, mantemos também um contador de mensagens, que resolve essa ambiguidade.
+
+    \item[Seleção por tipo.]
+    Assim como no System V, cada mensagem carrega um tipo, e o recebimento pode pedir uma mensagem de um tipo específico ou a primeira mensagem da fila, independente do tipo. Isso permite que uma mesma fila seja usada para vários fluxos de comunicação (por exemplo, um servidor que responde a cada cliente com o tipo igual ao PID do cliente). Como consequência, uma mensagem pode ser retirada do meio da fila, o que exige deslocar as mensagens seguintes; com no máximo 16 mensagens por fila, esse custo é pequeno.
+
+    \item[Chamadas não bloqueantes.]
+    Em muitas implementações, \texttt{receive} bloqueia o processo até que uma mensagem chegue \cite{tanenbaum2015}. Optamos por chamadas que retornam um erro imediatamente quando a fila está cheia (no envio) ou vazia (no recebimento). Cabe ao processo tentar novamente, o que resulta em espera ocupada, como mostra o programa de teste do produtor-consumidor.
+
+    \item[Validação separada das operações da fila.]
+    O arquivo \texttt{messages.c} é o dono da tabela de filas: ele implementa as chamadas de sistema e valida os argumentos recebidos do processo (índice da fila, ponteiro, tamanho e tipo). Já o arquivo \texttt{msg\_queue.c} implementa as operações da fila circular, que recebem um ponteiro para a fila e só retornam erros de estado (fila cheia, fila vazia e tipo não encontrado). A verificação de fila cheia fica dentro da inserção, para que verificação e inserção aconteçam na mesma seção crítica.
+\end{description}
+
+Algumas limitações permanecem e são apontadas para trabalhos futuros: a seção crítica das operações está identificada no código, mas ainda não há um mecanismo de exclusão mútua protegendo-a; e \texttt{msgclose} descarta as mensagens que ainda estiverem na fila.
+
+
+
+%-------------------------------------------------------------------------------
+\subsection{Detalhes da Implementação}
+%-------------------------------------------------------------------------------
+% Descreva como a solução foi implementada, conectando o código
+% à teoria.
+%
+% Tópicos a cobrir:
+% - Principais estruturas de dados (structs) e suas funções.
+% - Algoritmos chave utilizados.
+% - Fluxo de execução das funções mais importantes.
+% - Inclua pequenos trechos de código com o pacote 'listings'.
+%
+
+O mecanismo de troca de mensagens se baseia em uma tabela de filas circulares. Devido à ausência de uma rotina de alocação de memória, essa implementação usa um vetor estático de filas, e cada fila usa um vetor estático para armazenar suas mensagens:
+
+\begin{lstlisting}[
+    language=C,
+    caption={Estrutura de dados \texttt{msg\_queue}},
+    label={lst:msg_queue}
+]
+struct msg_queue {
+	int key;
+	int used;
+	unsigned count;
+	struct msg msgs[MAX_MSG];
+	int head;
+	int tail;
+};
+
+static struct msg_queue msg_queues[MAX_MSG_QUEUES];
+\end{lstlisting}
+
+O atributo \texttt{key} é a chave que identifica a fila. Ela é usada apenas por \texttt{sys\_msgget}, que procura na tabela a fila com aquela chave e devolve o seu índice na tabela (\texttt{qid}). As primitivas de envio e recebimento usam esse índice, e não a chave, para acessar a fila.
+
+O atributo \texttt{used} indica se aquela posição da tabela está ocupada por uma fila criada por \texttt{sys\_msgget} ou se está livre. Já \texttt{count} registra quantas mensagens a fila abriga no momento, o que permite saber se ela está vazia (\texttt{count == 0}) ou cheia (\texttt{count == MAX\_MSG}).
+
+Por fim, \texttt{head} e \texttt{tail} são atributos comuns de filas circulares: \texttt{head} é o índice da mensagem mais antiga, a próxima a ser retirada, e \texttt{tail} é o índice da próxima posição livre, onde será escrita a próxima mensagem. Ambos estão sempre entre $0$ e \texttt{MAX\_MSG} $- 1$: ao passar do fim do vetor, voltam ao início pela operação de módulo. Isso garante que toda nova mensagem é inserida apenas em posições livres.
+
+Cada mensagem carrega três informações: tipo, tamanho e conteúdo, representados por \texttt{type}, \texttt{size} e \texttt{buf}, respectivamente:
+
+\begin{lstlisting}[
+    language=C,
+    caption={Estrutura de dados \texttt{msg}},
+    label={lst:msg}
+]
+struct msg {
+	int type;
+	unsigned size;
+	unsigned char buf[MAX_MSG_SIZE];
+};
+\end{lstlisting}
+
+O tamanho \texttt{size} é definido pelo processo remetente e indica quantos bytes de \texttt{buf} são de fato a mensagem; o restante do vetor não é utilizado. O tipo \texttt{type} é sempre positivo, pois o valor $0$ é reservado no recebimento para indicar ``qualquer tipo''.
+
+A implementação das primitivas de troca de mensagens está contida nas funções \texttt{sys\_msgget}, \texttt{sys\_msgsnd}, \texttt{sys\_msgrcv} e \texttt{sys\_msgclose}, em \texttt{messages.c}, que usam as operações da fila circular \texttt{msgq\_insert}, \texttt{msgq\_find} e \texttt{msgq\_remove}, em \texttt{msg\_queue.c}.
+
+A operação de envio primeiro valida os argumentos e então copia as informações em um endereço temporário. Em seguida, tenta inserir a mensagem na fila: \texttt{msgq\_insert} verifica se a fila está cheia e, se não estiver, copia a mensagem para a posição \texttt{tail}, avança \texttt{tail} e incrementa \texttt{count}. 
+
+A operação de recebimento também valida os argumentos e, então, executa três passos que precisam acontecer juntos, sem que a fila seja alterada entre eles: encontrar a mensagem, verificar se ela cabe no buffer do processo e retirá-la da fila. Se o tipo pedido for $0$, a mensagem escolhida é a da cabeça; caso contrário, \texttt{msgq\_find} percorre a fila a partir da cabeça e devolve a posição da primeira mensagem daquele tipo. Se a mensagem for maior que o buffer informado, a chamada retorna um erro e a mensagem permanece na fila. Por fim, \texttt{msgq\_remove} copia a mensagem para uma variável local e a retira da fila, e só depois disso o conteúdo é copiado para o buffer do processo.
+
+Na remoção, se a mensagem estiver na cabeça da fila, basta avançar \texttt{head}. Se estiver no meio, as mensagens seguintes são deslocadas uma posição para trás, fechando o espaço deixado, e \texttt{tail} recua uma posição:
+
+\begin{lstlisting}[
+    language=C,
+    caption={Remoção de uma mensagem da fila circular},
+    label={lst:msgq_remove}
+]
+int msgq_remove(struct msg_queue *q, unsigned pos, struct msg *out) {
+  if (q->count <= 0) return ERR_FILA_VAZIA;
+
+  unsigned head = q->head;
+  unsigned tail = q->tail;
+
+  memcpy(out, &q->msgs[pos], sizeof(struct msg));
+
+  if (pos == head) {
+    q->head = (head + 1) % MAX_MSG;
+  } else {
+    /* quantas mensagens estao depois de pos */
+    unsigned depois = q->count - 1 - ((pos + MAX_MSG - head) % MAX_MSG);
+    unsigned atual = pos;
+    for (unsigned i = 0; i < depois; i++) {
+      unsigned prox = (atual + 1) % MAX_MSG;
+      memcpy(&q->msgs[atual], &q->msgs[prox], sizeof(struct msg));
+      atual = prox;
+    }
+    q->tail = (tail + MAX_MSG - 1) % MAX_MSG;
+  }
+
+  q->count--;
+  return 0;
+}
+\end{lstlisting}
+
+A expressão \texttt{(pos + MAX\_MSG - head) \% MAX\_MSG} calcula quantas posições depois da cabeça está a mensagem removida. A soma de \texttt{MAX\_MSG} é necessária porque, depois que a fila dá a volta no vetor, \texttt{pos} pode ser menor que \texttt{head}, e a subtração direta resultaria em um valor negativo.
+
+Foram adicionados os invocadores \texttt{msgget}, \texttt{msgsnd}, \texttt{msgrcv} e \texttt{msgclose} em \texttt{syscall.S}, com os números 16 a 19, e as entradas correspondentes na \texttt{Syscall\_Table} em \texttt{syscall\_Handler.S}, na mesma ordem. O número da chamada é passado no registrador \texttt{r7}, e os argumentos nos registradores \texttt{r0} a \texttt{r3}. Como \texttt{msgsnd} e \texttt{msgrcv} são as primeiras chamadas com quatro argumentos, foi necessário alterar o tratador de chamadas de sistema, que usava o registrador \texttt{r3} para calcular o endereço na tabela e sobrescrevia o quarto argumento; o cálculo passou a usar o registrador \texttt{r12}.
+
+%-------------------------------------------------------------------------------
+\subsection{Interface Pública (API)}
+%-------------------------------------------------------------------------------
+% Documente como outros módulos do kernel podem usar este módulo.
+% Essencialmente, é a documentação do arquivo .h correspondente.
+%
+% Para cada função pública:
+% - Nome da função.
+% - Descrição do que ela faz.
+% - Parâmetros (o que cada um significa).
+% - Valor de retorno (o que ela retorna e em que casos).
+%
+
+A princípio, são reservadas 8 filas circulares (\texttt{MAX\_MSG\_QUEUES}), cada uma contendo até 16 mensagens (\texttt{MAX\_MSG}), as quais possuem no máximo 64 bytes (\texttt{MAX\_MSG\_SIZE}). Essas constantes, as estruturas e os protótipos estão em \texttt{messages.h}.
+
+\begin{description}
+    \item[\texttt{int sys\_msgget(int key)}]
+    Obtém a fila de mensagens associada ao identificador \texttt{key}, criando-a se ainda não existir.
+
+    Três casos são previstos nessa busca: já existe uma fila com essa chave, não existe uma fila com essa chave mas há uma posição livre na tabela, e não existe uma fila com essa chave nem posição livre. Para o primeiro caso, o índice da fila é retornado imediatamente assim que é identificado. Para o segundo, a primeira posição livre encontrada é guardada em uma variável auxiliar e, ao fim da busca, uma nova fila vazia é criada nessa posição. Por fim, o último caso retorna um erro, indicando que a tabela de filas está cheia.
+
+    A função retorna o índice da fila na tabela (\texttt{qid}), entre $0$ e $7$, no caso de busca bem sucedida, e \texttt{ERR\_TABELA\_CHEIA} quando não há posições livres na tabela. Essa função não informa se a fila está cheia; isso é verificado no momento do envio.
+
+    \item[\texttt{int sys\_msgsnd(int qid, const void *buf, unsigned size, int type)}]
+    Rotina de envio de uma mensagem, dado o índice de uma fila na tabela (\texttt{qid}). A função copia \texttt{size} bytes a partir de \texttt{buf} e insere a mensagem, com o tipo \texttt{type}, no fim da fila.
+
+    O parâmetro \texttt{size} pode ser $0$, caso em que \texttt{buf} pode ser nulo e apenas o tipo carrega informação. O parâmetro \texttt{type} deve ser positivo.
+
+    Retorna $0$ em caso de sucesso. Em caso de falha, retorna \texttt{ERR\_QID\_INVALIDO}, \texttt{ERR\_FILA\_NAO\_INICIALIZADA}, \texttt{ERR\_BUF\_INVALIDO} (\texttt{buf} nulo com \texttt{size} maior que zero), \texttt{ERR\_TAM\_MSG\_INVALIDO} (\texttt{size} maior que \texttt{MAX\_MSG\_SIZE}), \texttt{ERR\_TIPO\_INVALIDO} (\texttt{type} menor ou igual a zero) ou \texttt{ERR\_FILA\_CHEIA}. A função não bloqueia: se a fila estiver cheia, o erro é retornado imediatamente.
+    
+    \item[\texttt{int sys\_msgrcv(int qid, void *buf, unsigned size, int type)}]
+    Rotina de recebimento de uma mensagem da fila \texttt{qid}. A função retira uma mensagem da fila e copia o seu conteúdo para \texttt{buf}.
+
+    O parâmetro \texttt{size} é a capacidade de \texttt{buf}, e não o tamanho da mensagem. O parâmetro \texttt{type} seleciona a mensagem: se for $0$, é retirada a primeira mensagem da fila, de qualquer tipo; se for positivo, é retirada a primeira mensagem daquele tipo, mesmo que não esteja na cabeça da fila.
+
+    Retorna o número de bytes copiados para \texttt{buf}, ou seja, o tamanho da mensagem recebida. Em caso de falha, retorna \texttt{ERR\_QID\_INVALIDO}, \texttt{ERR\_FILA\_NAO\_INICIALIZADA}, \texttt{ERR\_BUF\_INVALIDO} (\texttt{buf} nulo), \texttt{ERR\_TIPO\_INVALIDO} (\texttt{type} negativo), \texttt{ERR\_FILA\_VAZIA}, \texttt{ERR\_MSG\_NAO\_ENCONTRADA} (não há mensagem do tipo pedido) ou \texttt{ERR\_TAM\_BUF\_PEQUENO} (a mensagem não cabe em \texttt{buf}; nesse caso, ela permanece na fila). Assim como o envio, a função não bloqueia. Um buffer de \texttt{MAX\_MSG\_SIZE} bytes sempre comporta qualquer mensagem.
+
+    \item[\texttt{int sys\_msgclose(int qid)}]
+    Fecha a fila \texttt{qid}, liberando a sua posição na tabela para ser usada por uma nova chave. As mensagens que ainda estiverem na fila são descartadas.
+
+    Retorna $0$ em caso de sucesso ou \texttt{ERR\_QID\_INVALIDO} se \texttt{qid} estiver fora da tabela.
+\end{description}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{|l|c|l|}
+\hline
+\textbf{Código} & \textbf{Valor} & \textbf{Significado} \\ \hline
+\texttt{ERR\_TABELA\_CHEIA}          & $-2$  & Não há posição livre na tabela de filas \\ \hline
+\texttt{ERR\_FILA\_CHEIA}            & $-3$  & A fila já possui \texttt{MAX\_MSG} mensagens \\ \hline
+\texttt{ERR\_QID\_INVALIDO}          & $-4$  & \texttt{qid} fora da tabela de filas \\ \hline
+\texttt{ERR\_FILA\_NAO\_INICIALIZADA} & $-5$  & A fila não foi criada ou foi fechada \\ \hline
+\texttt{ERR\_BUF\_INVALIDO}          & $-6$  & Ponteiro do buffer nulo \\ \hline
+\texttt{ERR\_TAM\_MSG\_INVALIDO}     & $-7$  & Mensagem maior que \texttt{MAX\_MSG\_SIZE} \\ \hline
+\texttt{ERR\_MSG\_NAO\_ENCONTRADA}   & $-8$  & Nenhuma mensagem do tipo pedido \\ \hline
+\texttt{ERR\_FILA\_VAZIA}            & $-9$  & A fila não possui mensagens \\ \hline
+\texttt{ERR\_TAM\_BUF\_PEQUENO}      & $-10$ & A mensagem não cabe no buffer do processo \\ \hline
+\texttt{ERR\_TIPO\_INVALIDO}         & $-11$ & Tipo inválido para a operação \\ \hline
+\end{tabular}
+\caption{Códigos de erro do módulo de troca de mensagens.}
+\label{tab:msg_erros}
+\end{table}
+
+%-------------------------------------------------------------------------------
+\subsection{Testes e Verificação}
+%-------------------------------------------------------------------------------
+% Mostre como o funcionamento do módulo foi testado e validado.
+%
+% Tópicos a cobrir:
+% - Descreva a rotina de teste que foi adicionada à função kmain().
+% - Inclua a saída esperada (e obtida) na console serial do QEMU.
+% - Explique quais casos de borda foram testados.
+%
+
+O módulo foi testado de duas formas: por uma rotina de teste na função \texttt{kmain()}, que verifica a lógica das filas, e por um programa que dois processos executam pela shell, que verifica a comunicação através das chamadas de sistema.
+
+A rotina adicionada à \texttt{kmain()} é executada durante a inicialização, antes da criação do primeiro processo. Por esse motivo, ela chama diretamente as funções \texttt{sys\_msgget}, \texttt{sys\_msgsnd}, \texttt{sys\_msgrcv} e \texttt{sys\_msgclose}, sem passar pela instrução \texttt{SVC}. Cada teste compara o valor retornado com o esperado e imprime \texttt{[OK]} ou \texttt{[FALHOU]}, seguido da descrição do teste. Ao final, a fila usada é fechada, para não deixar estado para os programas executados depois. Os casos testados foram:
+
+\begin{itemize}
+    \item criação de uma fila e obtenção da mesma fila ao chamar \texttt{sys\_msgget} novamente com a mesma chave;
+    \item envio de três mensagens com tipos 1, 2 e 1 e recebimento da mensagem de tipo 2, que está no meio da fila, verificando o tamanho e o conteúdo retornados;
+    \item recebimento das mensagens restantes com tipo $0$, verificando que saem na ordem de envio;
+    \item recebimento de uma fila vazia;
+    \item envio para um \texttt{qid} fora da tabela;
+    \item envio de uma mensagem maior que \texttt{MAX\_MSG\_SIZE};
+    \item tipo inválido no envio ($0$) e no recebimento ($-1$);
+    \item envio com buffer nulo;
+    \item recebimento com um buffer menor que a mensagem, verificando que a mensagem continua na fila e pode ser recebida em seguida;
+    \item recebimento de um tipo que não existe na fila;
+    \item envio para uma fila cheia e, em seguida, o esvaziamento da fila depois de os índices darem a volta no vetor circular;
+    \item fechamento da fila e envio para a fila fechada.
+\end{itemize}
+
+A saída obtida na console serial do QEMU corresponde à esperada, com todos os testes aprovados:
+
+\begin{lstlisting}[caption={Saída da rotina de teste na \texttt{kmain()}}, label={lst:msg_teste_kmain}]
+Testando filas de mensagens (IPC)
+  [OK] msgget cria fila
+  [OK] msgget com a mesma chave devolve a mesma fila
+  [OK] msgsnd tipo 1
+  [OK] msgsnd tipo 2
+  [OK] msgsnd tipo 1
+  [OK] msgrcv tipo 2 devolve o tamanho
+  [OK] msgrcv tipo 2 devolve "segunda"
+  [OK] msgrcv tipo 0 devolve "primeira"
+  [OK] msgrcv tipo 0 devolve "terceira"
+  [OK] fila vazia
+  [OK] qid invalido
+  [OK] mensagem maior que o maximo
+  [OK] tipo invalido no envio
+  [OK] tipo invalido no recebimento
+  [OK] buffer nulo
+  [OK] buffer pequeno
+  [OK] mensagem continua na fila apos buffer pequeno
+  [OK] tipo nao encontrado
+  [OK] fila cheia
+  [OK] fila esvaziada apos dar a volta
+  [OK] msgclose
+  [OK] envio para fila fechada
+Filas de mensagens: todos os testes passaram.
+\end{lstlisting}
+
+Para testar a comunicação entre processos através das chamadas de sistema, foi adicionado o programa \texttt{prodcons}, que implementa o problema clássico do produtor-consumidor usando uma fila de mensagens como buffer limitado. O programa cria uma fila e, com \texttt{fork}, um processo filho, que atua como produtor e envia 30 itens (ou a quantidade passada como argumento), seguidos de uma mensagem vazia indicando o fim. O processo pai atua como consumidor e recebe os itens até a mensagem de fim. Como as chamadas não bloqueiam, o produtor tenta novamente enquanto a fila estiver cheia, e o consumidor, enquanto estiver vazia. Ao final, o pai espera o filho, fecha a fila e verifica se todos os itens chegaram em ordem.
+
+Como são enviados mais itens do que a fila comporta, o produtor enche a fila e passa a esperar até que o consumidor seja escalonado e retire mensagens, o que mostra o papel da fila como buffer limitado. A saída obtida, resumida, é a seguinte:
+
+\begin{lstlisting}[caption={Saída resumida do programa \texttt{prodcons}}, label={lst:msg_prodcons}]
+> prodcons
+prodcons: 30 itens, fila 0 com 16 posicoes
+   produtor: produziu 1
+   ...
+   produtor: produziu 16
+   produtor: fila cheia, esperando o consumidor
+consumidor: consumiu 1
+   ...
+consumidor: consumiu 16
+   produtor: produziu 17
+   ...
+   produtor: produziu 30
+   produtor: terminou
+consumidor: consumiu 17
+   ...
+consumidor: consumiu 30
+prodcons: 30 de 30 itens consumidos, em ordem
+\end{lstlisting}
+
+%-------------------------------------------------------------------------------
+\section{Cópia de conteúdo de memória}
+%-------------------------------------------------------------------------------
+% Descreva em alto nível o que este módulo faz e qual problema ele resolve
+% dentro do sistema operacional.
+%
+
+A fim de centralizar o método de cópia de conteúdo de um endereço de memória para outro, este módulo implementa uma rotina única de cópia, independente de tipagem. O foco é facilitar a implementação dessa funcionalidade em outras regiões do sistema, bem como otimizar alguns casos. Dado dois endereços e a quantidade de bytes a serem copiados, o módulo copia a quantidade de bytes informada, utilizando um dos dois caminhos descritos a seguir, copiando de um remetente para um destinatário correspondente.
+
+%-------------------------------------------------------------------------------
+\subsection{Decisões de Arquitetura e Design}
+%-------------------------------------------------------------------------------
+% Justificar o porque de ter feito as coisas de uma certa maneira.
+%
+% Tópicos a cobrir:
+% - Quais alternativas foram consideradas?
+% - Por que a abordagem escolhida foi a melhor para este projeto?
+% - Quais são as limitações ou trade-offs da abordagem escolhida?
+%
+
+A rotina foi inspirada em \texttt{memcpy} da biblioteca C. A implementação possui dois caminhos: quando os endereços estão alinhados para \texttt{long} e a quantidade de bytes é múltipla de \texttt{sizeof(long)}, ela tenta realizar a cópia em unidades de \texttt{long}; nos demais casos, copia byte a byte. No alvo ARM usado pelo projeto, \texttt{long} ocupa quatro bytes.
+
+O caminho com \texttt{long} foi incluído com a intenção de reduzir o número de iterações. Seu desempenho ainda não foi medido. Além disso, alinhamento e tamanho não garantem, por si só, que qualquer objeto em C possa ser acessado por meio de um ponteiro para \texttt{long}. Assim, essa implementação não deve ser considerada uma rotina genérica portável segundo as regras de acesso por tipo da linguagem C.
+
+A função não verifica se os endereços são válidos ou se as regiões têm capacidade suficiente. Origem e destino também não devem se sobrepor: assim como em \texttt{memcpy} da biblioteca C, o resultado de uma cópia entre regiões sobrepostas não é definido.
+
+%-------------------------------------------------------------------------------
+\subsection{Detalhes da Implementação}
+%-------------------------------------------------------------------------------
+% Descreva como a solução foi implementada, conectando o código
+% à teoria.
+%
+% Tópicos a cobrir:
+% - Principais estruturas de dados (structs) e suas funções.
+% - Algoritmos chave utilizados.
+% - Fluxo de execução das funções mais importantes.
+% - Inclua pequenos trechos de código com o pacote 'listings'.
+%
+
+A rotina gira em torno de uma única função, \texttt{memcpy}:
+
+\begin{lstlisting}[
+    language=C,
+    caption={Algoritmo de memory copy},
+    label={lst:memcpy}
+]
+void* memcpy(void* restrict dest, const void* restrict src, size_t count) {
+  size_t i;
+
+  if ((uintptr_t)dest % sizeof(long) == 0 &&
+      (uintptr_t)src  % sizeof(long) == 0 &&
+      count % sizeof(long) == 0) {
+    long* d       = dest;
+    const long* s = src;
+
+    for (i = 0; i < count / sizeof(long); i++)
+      d[i] = s[i];
+  } else {
+    char* d       = dest;
+    const char* s = src;
+
+    for (i = 0; i < count; i++)
+      d[i] = s[i];
+  }
+
+  return dest;
+}
+\end{lstlisting}
+
+A condição inicial verifica o alinhamento dos dois endereços e se \texttt{count} é múltiplo de \texttt{sizeof(long)}. Quando as três condições são satisfeitas, o laço copia \texttt{count / sizeof(long)} unidades por meio de ponteiros para \texttt{long}. Caso contrário, o laço copia \texttt{count} unidades por meio de ponteiros para \texttt{char}. Ao final, a função retorna o endereço original do destino. A condição verifica alinhamento e quantidade de bytes; ela não verifica o tipo dos objetos apontados.
+
+%-------------------------------------------------------------------------------
+\subsection{Interface Pública (API)}
+%-------------------------------------------------------------------------------
+% Documente como outros módulos do kernel podem usar este módulo.
+% Essencialmente, é a documentação do arquivo .h correspondente.
+%
+% Para cada função pública:
+% - Nome da função.
+% - Descrição do que ela faz.
+% - Parâmetros (o que cada um significa).
+% - Valor de retorno (o que ela retorna e em que casos).
+%
+
+Em \texttt{stringutils.h}, podemos encontrar o header da rotina:
+
+\begin{description}
+    \item[\texttt{void* memcpy(void* restrict dest, const void* restrict src, size_t count)}]
+    Copia \texttt{count} bytes de \texttt{src} para \texttt{dest} e retorna \texttt{dest}. O chamador deve fornecer regiões válidas, com espaço para essa quantidade de bytes e sem sobreposição. A implementação atual possui uma limitação no caminho que acessa os dados como \texttt{long}, descrita nas decisões de arquitetura.
+\end{description}
+%-------------------------------------------------------------------------------
+\subsection{Testes e Verificação}
+%-------------------------------------------------------------------------------
+% Mostre como o funcionamento do módulo foi testado e validado.
+%
+% Tópicos a cobrir:
+% - Descreva a rotina de teste que foi adicionada à função kmain().
+% - Inclua a saída esperada (e obtida) na console serial do QEMU.
+% - Explique quais casos de borda foram testados.
+%
+
+O programa \texttt{memcopy} demonstra o uso da rotina: copia os argumentos recebidos da shell para um vetor local e imprime seu conteúdo antes e depois da cópia. Antes de copiar cada argumento, verifica se o texto resultante cabe no vetor.
+
+A saída obtida na console serial do QEMU foi:
+
+\begin{lstlisting}[
+    caption={Saída do programa \texttt{memcopy}},
+    label={lst:programa-memcopy}
+]
+> memcopy teste da copia
+Antes da cópia:
+Depois da cópia: teste da copia
+>
+\end{lstlisting}
+
+Esse exemplo demonstra a cópia do texto informado, mas não mede o desempenho nem testa separadamente todos os caminhos e casos de borda da função.
